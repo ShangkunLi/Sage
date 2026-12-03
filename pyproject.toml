@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sage"
+version = "0.1.0"
+description = "Guided tensor graph superoptimization for TorchInductor"
+requires-python = ">=3.12"
+
+[project.entry-points."torch_dynamo_backends"]
+sage = "sage.backend:compile"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]

@@ -1,0 +1,30 @@
+# Python bytecode and packaging artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Testing, linting, and type-checking caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Jupyter and Triton runtime caches
+.ipynb_checkpoints/
+.triton/
+
+# Local notes, scratch research, and editor settings
+local/
+.vscode/
+.idea/
+.DS_Store
