@@ -7,6 +7,7 @@ name = "sage"
 version = "0.1.0"
 description = "Guided tensor graph superoptimization for TorchInductor"
 requires-python = ">=3.12"
+dependencies = ["egglog>=14,<15"]
 
 [project.entry-points."torch_dynamo_backends"]
 sage = "sage.backend:compile"
