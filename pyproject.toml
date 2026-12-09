@@ -11,6 +11,7 @@ dependencies = ["egglog>=14,<15"]
 
 [project.optional-dependencies]
 eval = ["torch>=2.6"]
+dev = ["pytest>=8", "pyright>=1.1"]
 
 [project.entry-points."torch_dynamo_backends"]
 sage = "sage.backend:compile"
@@ -20,3 +21,7 @@ package-dir = {"" = "python"}
 
 [tool.setuptools.packages.find]
 where = ["python"]
+
+[tool.pyright]
+include = ["python", "tests"]
+pythonVersion = "3.12"
