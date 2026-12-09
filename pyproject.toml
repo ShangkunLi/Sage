@@ -9,6 +9,9 @@ description = "Guided tensor graph superoptimization for TorchInductor"
 requires-python = ">=3.12"
 dependencies = ["egglog>=14,<15"]
 
+[project.optional-dependencies]
+eval = ["torch>=2.6"]
+
 [project.entry-points."torch_dynamo_backends"]
 sage = "sage.backend:compile"
 

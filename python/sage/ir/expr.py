@@ -91,14 +91,14 @@ class Tensor(Expr):
         cls, inputs: Vec[Tensor], body: Vec[Scalar], item_shape: Vec[i64]
     ) -> Tensor: ...
 
-    # Reduces `data` along `axis` (before the trailing `state_shape` dims) using `init` and `combine`.
+    # Reduces `data` along `axis` (before the trailing `item_shape` dims) using `init` and `combine`.
     # Binds the two incoming states in `combine` via `Scalar.left(i)` and `Scalar.right(i)`.
     @classmethod
     def reduce(
         cls,
         data: Tensor,
         axis: i64Like,
-        state_shape: Vec[i64],
+        item_shape: Vec[i64],
         init: Vec[Scalar],
         combine: Vec[Scalar],
     ) -> Tensor: ...
