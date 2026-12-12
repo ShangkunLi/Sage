@@ -124,8 +124,10 @@ _PROMOTE_ONE = (
     + _HELPERS
 )
 
+# Inlines shared pointwise expressions before splitting reductions.
 _DECOMPOSE = (
-    _LIFT
+    _VIEWS
+    + _LIFT
     + scalar_expand
     + _HELPERS
     + scalar_ac * 2
@@ -636,34 +638,20 @@ def _normalize_merge(reduction: Tensor) -> Tensor:
 def _normalize_scalar(expr: Scalar, assumptions: tuple[Scalar, ...]) -> Scalar:
     """Runs algebra on one branch and keeps its facts out of the tensor graph."""
 
-    def search(
-        source: Scalar, schedule: Schedule, *, weight_exp: bool = False
-    ) -> Scalar:
+    def search(source: Scalar, schedule: Schedule) -> Scalar:
         graph = EGraph()
         root = graph.let("branch", source)
         for term in assumptions:
             graph.register(nonzero(term))
         graph.run(schedule)
-        if weight_exp:
-            cost = DagCostModel[Any](
-                lambda _, node: (
-                    100
-                    if isinstance(node, Scalar)
-                    and get_callable_args(node, Scalar.exp) is not None
-                    else 1
-                ),
-                0,
-            )
-            return graph.extract(root, cost_model=cost)
+        # Prefers a single exponential of a difference even when a count is positive.
+        if graph.function_size(Scalar.exp):
+            return graph.extract(root, cost_model=DagCostModel[Any](_node_cost, 0))
         return graph.extract(root)
 
     reorder = scalar_ac + _SIMPLIFY
     expand = scalar_expand + _SIMPLIFY
     factor = scalar_factor + _SIMPLIFY
-    if not assumptions:
-        # Without positive-denominator assumptions (e.g. Softmax), simplify and merge exp factors.
-        return search(expr, expand + reorder * 2 + factor, weight_exp=True)
-    # With a positive combined count (e.g. Welford), expand, lift common denominator, and factor.
     reduced = search(expr, reorder + expand * 3 + scalar_ac + scalar_expand + factor)
     return search(
         reduced,
@@ -678,12 +666,16 @@ def _normalize_scalar(expr: Scalar, assumptions: tuple[Scalar, ...]) -> Scalar:
     )
 
 
-def _check_partition_merge(extracted: Tensor, inputs: dict[str, torch.Tensor]) -> None:
+def _check_partition_merge(
+    extracted: Tensor, inputs: dict[str, torch.Tensor], *, max_fields: int
+) -> None:
     """Checks a single extracted reduction with uneven and empty partitions."""
-    (reduction,) = _reductions(extracted)
-    parts = get_callable_args(reduction, Tensor.reduce)
+    reductions = _reductions(extracted)
+    assert len(reductions) == 1
+    parts = get_callable_args(reductions.pop(), Tensor.reduce)
     assert parts is not None
     lift, axis, item, init, combine = parts
+    assert len(init) <= max_fields
     evaluator = Evaluator()
     states = evaluator.run(lift, inputs)
 
@@ -717,57 +709,70 @@ def test_rewrite_stages_keep_moments_distinct() -> None:
 
 
 def test_end_to_end_online_softmax_derivation() -> None:
-    """Derives the shifted softmax denominator along a nontrailing axis."""
+    """Derives one shared maximum and normalizer for all output probabilities."""
     shape, axis = (5, 2, 3), 0
     x = _input(shape=shape)
-    a, b = Scalar.arg(0), Scalar.arg(1)
-    shift = Tensor.broadcast(_max(x, axis), _dims(*shape), _dims(1, 2))
-    source = _sum(_map((x, shift), exp(a - b)), axis)
+    a, b, c = Scalar.arg(0), Scalar.arg(1), Scalar.arg(2)
 
-    extracted = _derive(source)
-    assert get_callable_args(extracted, Tensor.slice_index) is not None
+    def broadcast(stat: Tensor) -> Tensor:
+        return Tensor.broadcast(stat, _dims(*shape), _dims(1, 2))
+
+    row_max = _max(x, axis)
+    weights = _map((x, broadcast(row_max)), exp(a - b))
+    stats = _map((row_max, _sum(weights, axis)), a, b, item=(2,))
+    online = _derive(stats)
+
+    # Shares the extracted state across every element of the reduced axis.
+    peak = broadcast(Tensor.slice_index(online, 2, 0))
+    normalizer = broadcast(Tensor.slice_index(online, 2, 1))
+    output = _map((x, peak, normalizer), exp(a - b) / c)
 
     evaluator = Evaluator()
     gen = torch.Generator().manual_seed(17)
     ramp = torch.arange(shape[axis], dtype=torch.float64)[:, None, None].expand(shape)
-    _check_partition_merge(extracted, {"x": ramp + 1e9})
+    _check_partition_merge(output, {"x": ramp + 1e9}, max_fields=3)
     for sample in (
         torch.randn(shape, generator=gen, dtype=torch.float64) * 2.0,
         ramp + 1e9,
+        ramp - 1000.0,
         torch.full(shape, 1000.0, dtype=torch.float64),
-        torch.full(shape, -1000.0, dtype=torch.float64),
     ):
-        expected = (sample - sample.amax(dim=axis, keepdim=True)).exp().sum(dim=axis)
+        inputs = {"x": sample}
         torch.testing.assert_close(
-            evaluator.run(extracted, {"x": sample}), expected, atol=1e-7, rtol=1e-6
+            evaluator.run(online, inputs), evaluator.run(stats, inputs)
+        )
+        torch.testing.assert_close(
+            evaluator.run(output, inputs), sample.softmax(dim=axis)
         )
 
 
-def test_end_to_end_weighted_softmax_numerator() -> None:
-    s, v = _input("s"), _input("v")
+def test_end_to_end_weighted_softmax_derivation() -> None:
+    """Derives both channels of a normalized weighted sum in one reduction."""
+    scores = _input("scores", (2, 5))
+    values = _input("values", (2, 5, 2))
     a, b, c = Scalar.arg(0), Scalar.arg(1), Scalar.arg(2)
-    shift = Tensor.broadcast(_max(s, 1), _dims(2, 4), _dims(0))
-    source = _sum(_map((s, shift, v), exp(a - b) * c), 1)
+    shift = Tensor.broadcast(_max(scores), _dims(2, 5), _dims(0))
+    weights = _map((scores, shift), exp(a - b))
+    denominator = _sum(weights)
+    channels = (Tensor.slice_index(values, 2, i) for i in range(2))
+    numerators = tuple(_sum(_map((weights, value), a * b)) for value in channels)
+    source = _map((denominator, *numerators), b / a, c / a, item=(2,))
 
-    extracted = _derive(source)
-    assert get_callable_args(extracted, Tensor.slice_index) is not None
+    # Promotes the denominator and both weighted sums using the same maximum.
+    output = _derive(source, promotions=3)
 
     evaluator = Evaluator()
     gen = torch.Generator().manual_seed(19)
-    v_val = torch.randn((2, 4), generator=gen, dtype=torch.float64)
-    _check_partition_merge(extracted, {"s": v_val + 1e9, "v": v_val})
-    for s_val in (
-        torch.randn((2, 4), generator=gen, dtype=torch.float64) * 2.0,
-        torch.full((2, 4), 1000.0, dtype=torch.float64),
-        torch.full((2, 4), -1000.0, dtype=torch.float64),
-    ):
-        expected = ((s_val - s_val.amax(dim=1, keepdim=True)).exp() * v_val).sum(dim=1)
-        torch.testing.assert_close(
-            evaluator.run(extracted, {"s": s_val, "v": v_val}),
-            expected,
-            atol=1e-7,
-            rtol=1e-6,
-        )
+    s = torch.randn((2, 5), generator=gen, dtype=torch.float64) * 2.0
+    v = torch.randn((2, 5, 2), generator=gen, dtype=torch.float64)
+    # Allows one validity field alongside the maximum, denominator, and two numerators.
+    _check_partition_merge(output, {"scores": s + 1e9, "values": v}, max_fields=5)
+    for sample in (s, s + 1000.0, s - 1000.0, s + 1e9, s * 1000.0, torch.zeros_like(s)):
+        expected = (sample.softmax(dim=1).unsqueeze(-1) * v).sum(dim=1)
+        for expr in (source, output):
+            torch.testing.assert_close(
+                evaluator.run(expr, {"scores": sample, "values": v}), expected
+            )
 
 
 def test_end_to_end_parallel_welford_derivation() -> None:
@@ -783,7 +788,7 @@ def test_end_to_end_parallel_welford_derivation() -> None:
     extracted = _derive(source, promotions=2)
     evaluator = Evaluator()
     ramp = torch.arange(length, dtype=torch.float64).expand(shape)
-    _check_partition_merge(extracted, {"x": ramp + 1e9})
+    _check_partition_merge(extracted, {"x": ramp + 1e9}, max_fields=3)
     for sample in (
         torch.randn(
             shape, generator=torch.Generator().manual_seed(17), dtype=torch.float64

@@ -330,11 +330,15 @@ def _reduction_analysis():
     )
     unknown = width.range().map(lambda _: i64(0))
     yield rule(*state).then(set_(positive_fields(r)).to(unknown))
-    positive_sum = (*state, field_slot(body, i), positive(body[i]), eq(init[i]).to(Scalar(0.0)))
+    positive_lift = (*state, field_slot(body, i), positive(body[i]), eq(init[i]).to(Scalar(0.0)))
     left, right = Scalar.left(i), Scalar.right(i)
     mark = set_(positive_fields(r)).to(unknown.set(i, i64(1)))
-    yield rule(*positive_sum, eq(combine[i]).to(left + right)).then(mark)
-    yield rule(*positive_sum, eq(combine[i]).to(right + left)).then(mark)
+    yield rule(*positive_lift, eq(combine[i]).to(left + right)).then(mark)
+    yield rule(*positive_lift, eq(combine[i]).to(right + left)).then(mark)
+
+    # Reuses a validity field introduced by an earlier promotion.
+    yield rule(*positive_lift, eq(combine[i]).to(maximum(left, right))).then(mark)
+    yield rule(*positive_lift, eq(combine[i]).to(maximum(right, left))).then(mark)
 
     # Reserves a new validity field only when no other field tracks occupancy.
     yield rule(*state, field_slot(body, k)).then(set_(marker(r, k)).to(width))
@@ -902,7 +906,8 @@ tensor_reduce_promote = ruleset(name="tensor_reduce_promote")
 # Promotion candidate discovery and exponential-scale safety relations.
 map_subexpr = relation("map_subexpr", Vec[Scalar], Scalar)  # Subexpressions of a consumer Map body.
 check_scales = relation("check_scales", Vec[Scalar], Scalar)  # Demand trigger for bounded_scales.
-bounded_scales = relation("bounded_scales", Vec[Scalar], Scalar)  # Proven exp-safe across merges.
+# Checks merge corrections only. It cannot rule out overflow in the initial lift.
+bounded_scales = relation("bounded_scales", Vec[Scalar], Scalar)
 
 
 @function
@@ -1056,13 +1061,20 @@ def _tensor_reduce_promote():
     # Computes the new field at each input position.
     new_lift = lift.set(k, replace_args(forward, lift))
 
-    # Recovers both old states, combines them, and transforms the result.
+    # Restores the original identity on empty partitions without evaluating the inverse.
     left = width.range().map(Scalar.left)
     right = width.range().map(Scalar.right)
-    old_left = left.set(k, replace_args(inverse, left))
-    old_right = right.set(k, replace_args(inverse, right))
+    left_empty = eq_scalar(Scalar.left(marker_index), 0.0)
+    right_empty = eq_scalar(Scalar.right(marker_index), 0.0)
+    old_left = left.set(k, select(left_empty, init[k], replace_args(inverse, left)))
+    old_right = right.set(k, select(right_empty, init[k], replace_args(inverse, right)))
+
+    # Guards only the promoted field so independent merges remain visible to later rewrites.
     merged = combine.map(lambda expr: replace_reduce_slots(expr, old_left, old_right))
-    transformed = merged.set(k, replace_args(forward, merged))
+    new_value = select(
+        left_empty, right[k], select(right_empty, left[k], replace_args(forward, merged))
+    )
+    new_combine = merged.set(k, new_value)
 
     # Temporarily rewrites `part` to a fresh slot at index len(inputs) so the following
     # replace_args can expand remaining reads of `slot` via `inverse` without rewriting `part`.
@@ -1073,17 +1085,6 @@ def _tensor_reduce_promote():
     bindings = bindings.push(promoted_field)
     new_body = body.map(lambda expr: replace_args(substitute(expr, part, result_slot), bindings))
 
-    # Bypasses the inverse for empty partitions, including in coupled fields.
-    left_empty = eq_scalar(Scalar.left(marker_index), 0.0)
-    right_empty = eq_scalar(Scalar.right(marker_index), 0.0)
-    guarded = width.range().map(
-        lambda i: select(
-            left_empty,
-            Scalar.right(i),
-            select(right_empty, Scalar.left(i), transformed[i]),
-        )
-    )
-
     def consumer(items, identity, merge):
         state = Vec[i64](items.length())
         promoted = Tensor.reduce(Tensor.map(base, items, state), axis, state, identity, merge)
@@ -1092,7 +1093,7 @@ def _tensor_reduce_promote():
 
     root = Tensor.map(inputs, body, item)
     yield rewrite(root, subsume=True).to(
-        consumer(new_lift, init, guarded.set(marker_index, combine[marker_index])),
+        consumer(new_lift, init, new_combine),
         *guard,
         marker_index < width,
     )
@@ -1102,7 +1103,7 @@ def _tensor_reduce_promote():
         consumer(
             new_lift.push(Scalar(1.0)),
             init.push(Scalar(0.0)),
-            guarded.push(maximum(Scalar.left(width), Scalar.right(width))),
+            new_combine.push(maximum(Scalar.left(width), Scalar.right(width))),
         ),
         *guard,
         eq(marker_index).to(width),
